@@ -5,26 +5,48 @@
 --           contributed each winning value.
 --
 -- Grain   : One row per (REG_KEY, RULE_DOMAIN_CODE)
---           A client with NAME + ADDRESS + CITIZENSHIP domains will therefore
---           produce three rows.
+--           A client with NAME + ADDRESS + CITIZENSHIP domains produces
+--           three rows.
 --
--- Lineage : The SOURCE_SYSTEM_CODE column (and SOURCE_CLIENT_ID when present)
---           carried on each SURVIVORSHIP row identifies WHICH source system
---           "won" the survivorship battle for that attribute domain.
+-- Tie-break: When multiple rows share GR_IND = TRUE for the same
+--           (REG_KEY, RULE_DOMAIN_CODE), the GOLDEN CTE keeps only the one
+--           with the highest UPDATED_DATE (most-recently confirmed winner).
+--           ⚠ Replace UPDATED_DATE with whatever timestamp/priority column
+--             your SURVIVORSHIP table actually carries, or use CLIENT_ATTRIBUTE_ID
+--             for a deterministic but arbitrary tie-break.
 --
--- Assumptions / things you must verify against your real DDL
--- (marked with ⚠ below):
---   ⚠  SURVIVORSHIP.SOURCE_SYSTEM_CODE  – source that contributed the record
---   ⚠  SURVIVORSHIP.SOURCE_CLIENT_ID    – that source system's own client id
---   ⚠  CLIENT_NAME column names         – FIRST_NAME, LAST_NAME, etc.
---   ⚠  CLIENT_ADDRESS column names      – ADDRESS_LINE_1, CITY, etc.
---   ⚠  CLIENT_CITIZENSHIP column names  – CITIZENSHIP_COUNTRY_CODE, etc.
---   ⚠  RULE_DOMAIN_CODE literal values  – 'NAME', 'ADDRESS', 'CITIZENSHIP'
+-- Lineage : SOURCE_SYSTEM_CODE (and SOURCE_CLIENT_ID when present) carried on
+--           each SURVIVORSHIP row identifies WHICH source system won that domain.
+--
+-- Dynamic table names: Standard SQL resolves table names at parse time, not
+--           runtime, so FROM 'CLIENT_' || RULE_DOMAIN_CODE is not possible in
+--           a plain view. The UNION ALL blocks below are the SQL-native
+--           equivalent: each branch handles one domain value and statically
+--           names its attribute table.
+--           See stored_procedures/SP_CLIENT_LINEAGE_DYNAMIC.sql for a Snowflake
+--           Scripting procedure that builds and executes the SQL dynamically,
+--           which may be useful if your domain list grows and changes often.
+--
+-- ⚠ Assumptions — verify all of these against your real DDL:
+--   SURVIVORSHIP.SOURCE_SYSTEM_CODE
+--   SURVIVORSHIP.SOURCE_CLIENT_ID    (remove if absent)
+--   SURVIVORSHIP.UPDATED_DATE        (replace with your tiebreaker column)
+--   CLIENT_NAME      column names: FIRST_NAME, LAST_NAME, MIDDLE_NAME, etc.
+--   CLIENT_ADDRESS   column names: ADDRESS_LINE_1, CITY, POSTAL_CODE, etc.
+--   CLIENT_CITIZENSHIP column names: CITIZENSHIP_COUNTRY_CODE, etc.
+--   RULE_DOMAIN_CODE literal values: 'NAME', 'ADDRESS', 'CITIZENSHIP'
 -- =============================================================================
 
 CREATE OR REPLACE VIEW CLIENT_REGISTRY.CLIENT_LINEAGE AS
 
--- ── Step 1: isolate only the winning survivorship rows ──────────────────────
+-- ── Step 1: one winning survivorship row per (REG_KEY, RULE_DOMAIN_CODE) ────
+--
+--   QUALIFY drops any duplicate GR_IND = TRUE rows that may exist for the same
+--   client + domain. The ORDER BY picks which duplicate to keep.
+--   ⚠ Adjust the ORDER BY to match your tiebreaker logic:
+--       UPDATED_DATE DESC     → keep the most recently updated winner
+--       CONFIDENCE_SCORE DESC → keep the highest-confidence winner
+--       CLIENT_ATTRIBUTE_ID   → deterministic but arbitrary (last resort)
 WITH GOLDEN AS (
     SELECT
         REG_KEY,
@@ -34,6 +56,10 @@ WITH GOLDEN AS (
         SOURCE_CLIENT_ID             -- ⚠ remove/rename if not present
     FROM CLIENT_REGISTRY.SURVIVORSHIP
     WHERE GR_IND = TRUE
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY REG_KEY, RULE_DOMAIN_CODE
+        ORDER BY UPDATED_DATE DESC, CLIENT_ATTRIBUTE_ID DESC  -- ⚠ adjust tiebreaker
+    ) = 1
 )
 
 -- ── NAME domain ─────────────────────────────────────────────────────────────
@@ -150,6 +176,14 @@ JOIN CLIENT_REGISTRY.CLIENT_CITIZENSHIP c
     ON g.CLIENT_ATTRIBUTE_ID = c.CLIENT_ATTRIBUTE_ID  -- ⚠ verify FK column name
 WHERE g.RULE_DOMAIN_CODE = 'CITIZENSHIP'              -- ⚠ verify literal value
 
--- Add further UNION ALL blocks here for each additional RULE_DOMAIN_CODE
--- (e.g. TAX_ID, PHONE, EMAIL, DATE_OF_BIRTH, etc.)
+-- ── Add further UNION ALL blocks for additional domains ──────────────────────
+-- Pattern:
+--   SELECT g.REG_KEY, g.RULE_DOMAIN_CODE, g.CLIENT_ATTRIBUTE_ID,
+--          g.SOURCE_SYSTEM_CODE, g.SOURCE_CLIENT_ID,
+--          CAST(NULL AS VARCHAR) AS FIRST_NAME, ... (all other domain columns)
+--          x.<domain_column_1>, x.<domain_column_2>, ...
+--   FROM GOLDEN g
+--   JOIN CLIENT_REGISTRY.CLIENT_<DOMAIN> x
+--       ON g.CLIENT_ATTRIBUTE_ID = x.CLIENT_ATTRIBUTE_ID
+--   WHERE g.RULE_DOMAIN_CODE = '<DOMAIN>'
 ;
