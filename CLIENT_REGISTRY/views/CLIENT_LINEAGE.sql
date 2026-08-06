@@ -39,27 +39,23 @@
 
 CREATE OR REPLACE VIEW CLIENT_REGISTRY.CLIENT_LINEAGE AS
 
--- ── Step 1: one winning survivorship row per (REG_KEY, RULE_DOMAIN_CODE) ────
+-- ── Step 1: all distinct winning CLIENT_ATTRIBUTE_IDs ───────────────────────
 --
---   QUALIFY drops any duplicate GR_IND = TRUE rows that may exist for the same
---   client + domain. The ORDER BY picks which duplicate to keep.
---   ⚠ Adjust the ORDER BY to match your tiebreaker logic:
---       UPDATED_DATE DESC     → keep the most recently updated winner
---       CONFIDENCE_SCORE DESC → keep the highest-confidence winner
---       CLIENT_ATTRIBUTE_ID   → deterministic but arbitrary (last resort)
+--   Returns every distinct CLIENT_ATTRIBUTE_ID where GR_IND = TRUE.
+--   A client may have more than one winner per RULE_DOMAIN_CODE (e.g. dual
+--   citizenship, multiple valid addresses). Each one produces its own row
+--   in the final view.
+--   DISTINCT guards against the same CLIENT_ATTRIBUTE_ID being duplicated
+--   in SURVIVORSHIP by an ETL issue.
 WITH GOLDEN AS (
-    SELECT
+    SELECT DISTINCT
+        CLIENT_ATTRIBUTE_ID,
         REG_KEY,
         RULE_DOMAIN_CODE,
-        CLIENT_ATTRIBUTE_ID,
         SOURCE_SYSTEM_CODE,          -- ⚠ adjust if named differently
         SOURCE_CLIENT_ID             -- ⚠ remove/rename if not present
     FROM CLIENT_REGISTRY.SURVIVORSHIP
     WHERE GR_IND = TRUE
-    QUALIFY ROW_NUMBER() OVER (
-        PARTITION BY REG_KEY, RULE_DOMAIN_CODE
-        ORDER BY UPDATED_DATE DESC, CLIENT_ATTRIBUTE_ID DESC  -- ⚠ adjust tiebreaker
-    ) = 1
 )
 
 -- ── NAME domain ─────────────────────────────────────────────────────────────
